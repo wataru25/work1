@@ -1,0 +1,175 @@
+# Windows PowerShell 5.1: own interactive session logon/logoff only.
+# No administrator privileges, no changes to policies, no security-log access.
+# Optional Destination must be an approved, existing private company folder.
+param(
+    [string]$EnvironmentName = $env:COMPUTERNAME,
+    [string]$Destination = '',
+    [string]$ExpectedAccount = ''
+)
+$ErrorActionPreference = 'Stop'
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+if ($ExpectedAccount -and $identity -ine $ExpectedAccount) {
+    throw '実行ユーザーが指定アカウントと一致しないため、記録しません。'
+}
+$root = Join-Path $env:LOCALAPPDATA 'PCSignInOutHistory'
+[void](New-Item -ItemType Directory -Path $root -Force)
+$messages = New-Object 'System.Collections.Generic.List[string]'
+$messages.Add("実行日時: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+$tag = ($EnvironmentName + '_' + $env:COMPUTERNAME) -replace '[<>:"/\\|?*\x00-\x1f]', '_'
+$statusPath = Join-Path $root ("status_" + $tag + ".txt")
+$channel = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+
+function Save-Csv($items, [string]$path) {
+    if (@($items).Count -eq 0) { return }
+    $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $items | Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+}
+
+function Read-Csv([string]$path) {
+    if (Test-Path -LiteralPath $path) {
+        Import-Csv -LiteralPath $path -Encoding UTF8
+    }
+}
+
+function Merge-Events($items) {
+    $map = @{}
+    foreach ($item in @($items)) {
+        if ($item -and $item.Key) { $map[$item.Key] = $item }
+    }
+    $map.Values | Sort-Object UtcTime, @{Expression={ [long]$_.RecordId }}
+}
+
+function Session-Row($start, $end, [string]$status) {
+    $ref = if ($start) { $start } else { $end }
+    [pscustomobject][ordered]@{
+        '利用環境' = $ref.Environment
+        'PC名' = $ref.Computer
+        'サインイン日時' = if ($start) { $start.LocalTime } else { '' }
+        'サインアウト日時' = if ($end) { $end.LocalTime } else { '' }
+        'セッションID' = $ref.SessionId
+        '状態' = $status
+        '照合キー' = $ref.Key
+    }
+}
+
+function Build-Sessions($items) {
+    # Match by computer and session ID, in chronological order.
+    # Never infer a missing time, never pair across separate computers.
+    foreach ($group in @($items | Group-Object Environment, Computer)) {
+        $open = @{}
+        foreach ($e in @($group.Group | Sort-Object UtcTime, @{Expression={ [long]$_.RecordId }})) {
+            $id = [string]$e.SessionId
+            if ([string]::IsNullOrWhiteSpace($id)) {
+                if ($e.Event -eq 'SignIn') { Session-Row $e $null 'セッションID不明' }
+                else { Session-Row $null $e 'セッションID不明' }
+                continue
+            }
+            if ($e.Event -eq 'SignIn') {
+                if ($open.ContainsKey($id)) {
+                    Session-Row $open[$id] $null 'サインアウト未確認'
+                }
+                $open[$id] = $e
+            } elseif ($e.Event -eq 'SignOut') {
+                if ($open.ContainsKey($id)) {
+                    Session-Row ($open[$id]) $e '記録済み'
+                    $open.Remove($id)
+                } else {
+                    Session-Row $null $e 'サインイン未確認'
+                }
+            }
+        }
+        foreach ($k in @($open.Keys)) {
+            Session-Row ($open[$k]) $null 'サインアウト未取得'
+        }
+    }
+}
+
+function Save-History([string]$folder, $newRows) {
+    $eventDir = Join-Path $folder 'Events'
+    $sessionDir = Join-Path $folder 'Sessions'
+    [void](New-Item -ItemType Directory -Path $eventDir -Force)
+    [void](New-Item -ItemType Directory -Path $sessionDir -Force)
+    $eventFile = Join-Path $eventDir ("events_" + $tag + ".csv")
+    $sessionFile = Join-Path $sessionDir ("sessions_" + $tag + ".csv")
+    $prior = @(Read-Csv $eventFile)
+    $combined = @(Merge-Events @($prior + @($newRows)))
+    if ($combined.Count -gt 0) {
+        Save-Csv $combined $eventFile
+        $sessions = @(Build-Sessions $combined | Sort-Object 'サインイン日時','サインアウト日時' -Descending)
+        Save-Csv $sessions $sessionFile
+    }
+    $messages.Add("保存イベント件数: $($combined.Count) / $folder")
+    $combined
+}
+
+try {
+    $found = @()
+    try {
+        $found = @(Get-WinEvent -FilterHashtable @{LogName=$channel; Id=21,23} -ErrorAction Stop)
+        $messages.Add("イベントログ取得成功: $($found.Count) 件")
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+            $messages.Add('該当イベントなし')
+        } else {
+            $messages.Add("イベントログ取得不可: $($_.Exception.Message)")
+        }
+    }
+    $newRows = @(
+        foreach ($event in $found) {
+            [xml]$xml = $event.ToXml()
+            $u = $xml.SelectSingleNode("/*[local-name()='Event']/*[local-name()='UserData']//*[local-name()='User']")
+            if (-not $u) {
+                $u = $xml.SelectSingleNode("/*[local-name()='Event']/*[local-name()='EventData']/*[@Name='User']")
+            }
+            # Exact Windows account-name match; records with unknown users are excluded.
+            if (-not $u -or $u.InnerText -ine $identity) { continue }
+            $session = $xml.SelectSingleNode("/*[local-name()='Event']/*[local-name()='UserData']//*[local-name()='SessionID']")
+            if (-not $session) {
+                $session = $xml.SelectSingleNode("/*[local-name()='Event']/*[local-name()='EventData']/*[@Name='SessionID']")
+            }
+            $sessionId = if ($session) { $session.InnerText } else { '' }
+            $utc = $event.TimeCreated.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffffff'Z'")
+            $kind = if ($event.Id -eq 21) { 'SignIn' } else { 'SignOut' }
+            [pscustomobject]@{
+                Key = "$EnvironmentName|$($event.MachineName)|$channel|$($event.RecordId)|$utc"
+                Environment = $EnvironmentName
+                Computer = $event.MachineName
+                SessionId = $sessionId
+                Event = $kind
+                LocalTime = $event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
+                UtcTime = $utc
+                RecordId = [string]$event.RecordId
+            }
+        }
+    )
+    $messages.Add("本人のイベント取得件数: $($newRows.Count)")
+    if ($newRows.Count -eq 0) {
+        $messages.Add('注意: 本人のイベントを確認できません。閲覧権限・アカウント表記・ログ有効性を確認してください。')
+    }
+    $localRows = @(Save-History $root $newRows)
+    if ($Destination) {
+        try {
+            if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+                throw '指定先フォルダが存在しないか、アクセスできません。'
+            }
+            [void](Save-History $Destination $localRows)
+            $messages.Add('共有先への保存完了')
+        } catch {
+            $messages.Add("共有先への保存失敗: $($_.Exception.Message)")
+            $messages.Add('ローカル履歴を残しました。指定先が利用可能な時に再実行してください。')
+        }
+    } else {
+        $messages.Add('共有先未指定: ローカルにのみ保存')
+    }
+} catch {
+    $messages.Add("処理失敗: $($_.Exception.Message)")
+    $messages.Add('CSVを直接開いている場合は閉じてから再実行してください。')
+} finally {
+    $messages | Set-Content -LiteralPath $statusPath -Encoding UTF8
+    $messages | Write-Output
+}
